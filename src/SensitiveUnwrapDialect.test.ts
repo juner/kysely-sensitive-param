@@ -293,4 +293,74 @@ describe("SensitiveUnwrappingDialect", () => {
 
     expect(wrappedDialect.createDriver()).toBe(wrappedDialect.createDriver());
   });
+
+  it("prefers own properties over shadowed prototype properties", async () => {
+    const driver = new FakeDriverWithPrototypeMethod({ value: "ok" });
+    const ownInit = vi.fn(async () => undefined);
+    driver.init = ownInit;
+
+    const wrappedDriver = new SensitiveUnwrappingDialect(createDialect(driver)).createDriver();
+
+    await wrappedDriver.init();
+
+    expect(ownInit).toHaveBeenCalledTimes(1);
+  });
+
+  it("handles getter-only and setter-only accessor properties", async () => {
+    let writtenValue = "";
+    const connection = new FakeConnection();
+    Object.defineProperty(connection, "readOnlyProp", {
+      configurable: true,
+      enumerable: true,
+      get() {
+        return "readonly-value";
+      },
+    });
+    Object.defineProperty(connection, "writeOnlyProp", {
+      configurable: true,
+      enumerable: true,
+      set(value: string) {
+        writtenValue = value;
+      },
+    });
+
+    const driver = new FakeDriver();
+    driver.acquireConnection = vi.fn(async () => connection as DatabaseConnection);
+
+    const wrappedDriver = new SensitiveUnwrappingDialect(createDialect(driver)).createDriver();
+    const wrappedConnection = await wrappedDriver.acquireConnection();
+    const wrappedWithAccessors = wrappedConnection as unknown as {
+      readOnlyProp: string
+      writeOnlyProp: string
+    };
+
+    expect(wrappedWithAccessors.readOnlyProp).toBe("readonly-value");
+    expect(Object.getOwnPropertyDescriptor(wrappedConnection, "readOnlyProp")?.set).toBeUndefined();
+
+    wrappedWithAccessors.writeOnlyProp = "written-value";
+
+    expect(writtenValue).toBe("written-value");
+    expect(Object.getOwnPropertyDescriptor(wrappedConnection, "writeOnlyProp")?.get).toBeUndefined();
+  });
+
+  it("skips keys whose property descriptor is missing", () => {
+    const driver = new FakeDriver();
+    const proxiedDriver = new Proxy(driver, {
+      ownKeys(target) {
+        return [...Reflect.ownKeys(target), "ghost"];
+      },
+      getOwnPropertyDescriptor(target, prop) {
+        if (prop === "ghost") {
+          return undefined;
+        }
+        return Reflect.getOwnPropertyDescriptor(target, prop);
+      },
+    });
+
+    const wrappedDriver = new SensitiveUnwrappingDialect(createDialect(proxiedDriver)).createDriver();
+
+    expect("ghost" in wrappedDriver).toBe(false);
+    (wrappedDriver as unknown as { customMethod: () => void }).customMethod();
+    expect(driver.customMethod).toHaveBeenCalledTimes(1);
+  });
 });
